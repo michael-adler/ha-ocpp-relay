@@ -17,12 +17,19 @@ from urllib.parse import urlsplit, urlunsplit
 import websockets
 import websockets.exceptions
 
-from ..shared.anonymize import register_identifier
+from ..shared import packet_cache
+from ..shared.anonymize import MAX_IDENTIFIER_LEN, JsonLog, register_identifier
 from ..shared.models import MessageData
 
 # Maximum number of pending snoop/MQTT messages before older ones are dropped.
 # Prevents unbounded memory growth when consumers are slow or disconnected.
 SNOOP_QUEUE_MAXSIZE = 1000
+
+# Longest encoded snoop message that is sent, in bytes.  This is the default
+# receive limit of the websockets library.  A client that gets a longer message
+# closes its connection, which carries the data of every charger.  A frame the
+# relay accepts can exceed this once it is wrapped and non-ASCII is escaped.
+MAX_SNOOP_MESSAGE_LEN = 2**20
 
 # WebSocket keepalive for charge point connections.  The relay pings each charge
 # point every CP_PING_INTERVAL seconds and closes the connection (code 1011) if no
@@ -132,12 +139,44 @@ class SnoopWebSocketServer:
         for ws in sockets:
             await self._drop_socket(ws, close=True)
 
+    def _encode(self, msg: MessageData) -> str | None:
+        """Encode one snoop event as JSON, or return None if it can't be sent.
+
+        A charger controls the payload.  For example, one that is nested too
+        deeply raises RecursionError, and one that is too long makes clients
+        disconnect.  Such a message must only be skipped, not stop the snoop
+        stream for every charger.
+        """
+        try:
+            msg_json = json.dumps(asdict(msg))
+        except Exception as err:  # noqa: BLE001
+            register_identifier(msg.cp_id)
+            self._logger.warning(
+                "Skipping snoop message for CP %s that can't be encoded: %s",
+                msg.cp_id,
+                type(err).__name__,
+            )
+            return None
+        # json.dumps() escapes non-ASCII, so characters and bytes are the same.
+        if len(msg_json) > MAX_SNOOP_MESSAGE_LEN:
+            register_identifier(msg.cp_id)
+            self._logger.warning(
+                "Skipping snoop message for CP %s that is too long: %d bytes, limit %d",
+                msg.cp_id,
+                len(msg_json),
+                MAX_SNOOP_MESSAGE_LEN,
+            )
+            return None
+        return msg_json
+
     async def _forward_messages(self) -> None:
         """Consume relay events and broadcast them to all snoop clients."""
         while True:
             msg = await self._snoop_queue.get()
             try:
-                msg_json = json.dumps(asdict(msg))
+                msg_json = self._encode(msg)
+                if msg_json is None:
+                    continue
                 # Iterate over a snapshot so disconnected sockets can be removed safely.
                 async with self._snoop_sockets_lock:
                     sockets = list(self._snoop_sockets)
@@ -161,17 +200,14 @@ class SnoopWebSocketServer:
         # events that occurred before it connected.
         try:
             for per_cp in list(self._cp_packet_cache.values()):
-                boot = per_cp.get("BootNotification")
-                if boot is not None:
-                    await ws.send(json.dumps(asdict(boot)))
-                for key in sorted(
-                    (k for k in per_cp if k.startswith("StatusNotification:")),
-                    key=lambda k: int(k.split(":")[1]),
-                ):
-                    await ws.send(json.dumps(asdict(per_cp[key])))
-                for key, msg in per_cp.items():
-                    if key != "BootNotification" and not key.startswith("StatusNotification:"):
-                        await ws.send(json.dumps(asdict(msg)))
+                # sorted() also takes a snapshot: the cache can change during send().
+                cached = sorted(
+                    per_cp.items(), key=lambda item: packet_cache.replay_order(item[0])
+                )
+                for _key, msg in cached:
+                    msg_json = self._encode(msg)
+                    if msg_json is not None:
+                        await ws.send(msg_json)
         except Exception:  # noqa: BLE001
             pass
         try:
@@ -229,7 +265,7 @@ class OCPPRelay:
         self._trigger_state: dict[str, dict] = {}
         self._background_tasks: set[asyncio.Task] = set()
         # Per-CP packet cache: cp_id → {cache_key → MessageData snoop event}.
-        # Keys: "BootNotification", "StatusNotification:<connectorId>".
+        # See shared/packet_cache.py for the keys and limits.
         # Cleared per-CP on disconnect; replayed to snoop clients that connect mid-session.
         self._cp_packet_cache: dict[str, dict[str, MessageData]] = {}
 
@@ -299,6 +335,7 @@ class OCPPRelay:
         # Deadline expired with no cached BootNotification — send the trigger.
         if cp_id not in self._trigger_state:
             return  # CP disconnected during final check
+        register_identifier(cp_id)  # keep it masked in the log lines below
         state = self._trigger_state[cp_id]
         msg_id = f"relay-boot-{uuid.uuid4().hex}"
         state["boot_trigger_ids"].add(msg_id)
@@ -356,7 +393,7 @@ class OCPPRelay:
         if msg_type in (3, 4) and state is not None and msg_id in state.get("boot_trigger_ids", set()):
             state["boot_trigger_ids"].discard(msg_id)
             self._logger.debug(
-                "Dropped boot TriggerMessage response from CP %s: %s", cp_id, json.dumps(json_message)
+                "Dropped boot TriggerMessage response from CP %s: %s", cp_id, JsonLog(json_message)
             )
             return False, False
 
@@ -373,13 +410,13 @@ class OCPPRelay:
                 self._logger.debug(
                     "TriggerMessage accepted by CP %s; will capture next MeterValues: %s",
                     cp_id,
-                    json.dumps(json_message),
+                    JsonLog(json_message),
                 )
             else:
                 self._logger.debug(
                     "TriggerMessage not accepted by CP %s (dropped): %s",
                     cp_id,
-                    json.dumps(json_message),
+                    JsonLog(json_message),
                 )
             return False, False
 
@@ -407,6 +444,15 @@ class OCPPRelay:
         """Bridge one charge point connection to the configured CSMS peer."""
         # The CP identifier is encoded in the websocket URL path.
         charge_point_id = cp_ws.request.path.strip("/")
+        if len(charge_point_id) > MAX_IDENTIFIER_LEN:
+            # Too long to be registered for masking, so do not log the ID.
+            self._logger.error(
+                "Charge point ID is too long (%d characters, limit %d); closing connection (code=4001).",
+                len(charge_point_id),
+                MAX_IDENTIFIER_LEN,
+            )
+            await cp_ws.close(code=4001, reason="charge point id too long")
+            return
         # Register before the first log line that mentions the ID, so masked
         # logs never show it.  The ID is often the charger's serial number.
         register_identifier(charge_point_id)
@@ -524,15 +570,18 @@ class OCPPRelay:
                     for sock in (cp_ws, csms_ws):
                         await _close_ws(sock)
 
+            register_identifier(charge_point_id)
             self._logger.info("Relay connection closed for charge point %s", charge_point_id)
 
         except Exception as err:  # noqa: BLE001
+            register_identifier(charge_point_id)
             self._logger.error(
                 "Unexpected error in relay for charge point %s: %s", charge_point_id, err
             )
         finally:
             self._trigger_state.pop(charge_point_id, None)
             self._cp_packet_cache.pop(charge_point_id, None)
+            register_identifier(charge_point_id)
             self._logger.info("Charge point disconnected: %s", charge_point_id)
             self._put_snoop(
                 MessageData(
@@ -565,7 +614,11 @@ class OCPPRelay:
         while True:
             try:
                 message = await source_ws.recv()
+                # Many other IDs may have been registered while waiting.  Register
+                # again so the log lines below never show this one.
+                register_identifier(cp_id)
             except websockets.exceptions.ConnectionClosed as err:
+                register_identifier(cp_id)
                 # The close details distinguish a peer-initiated close (received
                 # code), a relay-initiated keepalive timeout (sent 1011) and an
                 # abnormal TCP drop (no close frame, 1006).
@@ -575,17 +628,25 @@ class OCPPRelay:
                 return
 
             # Guard against malformed (non-list) OCPP frames before indexing.
+            # Besides JSONDecodeError, json.loads() raises other ValueErrors, e.g.
+            # for a huge integer, and RecursionError for deep nesting.
             try:
                 json_message = json.loads(message)
-            except json.JSONDecodeError as err:
+            except (ValueError, RecursionError) as err:
                 if _warn_count < _WARN_LIMIT:
                     self._logger.warning(
-                        "Non-JSON frame from %s for CP %s (dropping): %s", source_name, cp_id, err
+                        "Undecodable frame from %s for CP %s (dropping): %s", source_name, cp_id, err
                     )
                     _warn_count += 1
                 continue
 
-            if not isinstance(json_message, list) or len(json_message) < 3:
+            # The message ID must be hashable to be looked up among pending triggers.
+            # OCPP requires a string, but a number is let through as before.
+            if (
+                not isinstance(json_message, list)
+                or len(json_message) < 3
+                or isinstance(json_message[1], (list, dict))
+            ):
                 if _warn_count < _WARN_LIMIT:
                     self._logger.warning(
                         "Malformed OCPP frame from %s for CP %s (dropping): %r",
@@ -599,32 +660,19 @@ class OCPPRelay:
             should_forward = True
             should_snoop = True
             if trigger_cp_ws is not None:
-                if (
-                    json_message[0] == 2
-                    and len(json_message) >= 3
-                    and json_message[2] == "BootNotification"
-                ):
-                    self._cp_packet_cache.setdefault(cp_id, {})["BootNotification"] = MessageData(
-                        event="Message",
-                        sender="CP",
-                        protocol=protocol,
-                        cp_id=cp_id,
-                        payload=json_message,
-                    )
-                if (
-                    json_message[0] == 2
-                    and len(json_message) >= 4
-                    and json_message[2] == "StatusNotification"
-                    and isinstance(json_message[3], dict)
-                ):
-                    connector_id = json_message[3].get("connectorId", 0)
-                    cache_key = f"StatusNotification:{connector_id}"
-                    self._cp_packet_cache.setdefault(cp_id, {})[cache_key] = MessageData(
-                        event="Message",
-                        sender="CP",
-                        protocol=protocol,
-                        cp_id=cp_id,
-                        payload=json_message,
+                cache_key = packet_cache.cache_key(json_message)
+                if cache_key is not None:
+                    packet_cache.store(
+                        self._cp_packet_cache.setdefault(cp_id, {}),
+                        cache_key,
+                        MessageData(
+                            event="Message",
+                            sender="CP",
+                            protocol=protocol,
+                            cp_id=cp_id,
+                            payload=json_message,
+                        ),
+                        len(message),
                     )
                 should_forward, should_snoop = self._process_cp_to_cpms_frame(
                     json_message, cp_id, trigger_cp_ws
@@ -634,6 +682,7 @@ class OCPPRelay:
                 try:
                     await target_ws.send(message)
                 except websockets.exceptions.ConnectionClosed as err:
+                    register_identifier(cp_id)
                     self._logger.info(
                         "Connection closed on %s side while relaying for CP %s: %s",
                         target_name,
@@ -643,11 +692,12 @@ class OCPPRelay:
                     return
 
             if should_forward:
-                # Log the raw frame so standard HA debug logging captures all
+                register_identifier(cp_id)  # send() may have waited
+                # Log the frame so standard HA debug logging captures all
                 # relayed OCPP traffic without needing a snoop client.  idTags
                 # and charger identifiers are masked by the logging filter.
                 self._logger.debug(
-                    "Relayed %s -> %s for CP %s: %s", source_name, target_name, cp_id, message
+                    "Relayed %s -> %s for CP %s: %s", source_name, target_name, cp_id, JsonLog(json_message)
                 )
 
             if should_snoop:

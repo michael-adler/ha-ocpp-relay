@@ -8,7 +8,7 @@ import logging
 
 import websockets
 
-from custom_components.ha_ocpp_relay.shared.anonymize import anonymize_payload
+from custom_components.ha_ocpp_relay.shared.anonymize import anonymize_payload, anonymize_text
 from relay_server.cli.common import configure_logging
 
 
@@ -46,8 +46,8 @@ Record a stream of OCPP snoop messages to a file.
     parser.add_argument(
         "--anon", action="store_true",
         help="""Mask idTags (RFID card numbers), charge point IDs, charger serial and SIM
-numbers in the recording and in all output. Each value is replaced with a short stable
-hash so different cards and chargers remain distinguishable.
+numbers in the recording and in all output. Each value is replaced with a short
+code so different cards and chargers remain distinguishable. Codes change on every run.
 Use this for recordings that will be shared, e.g. attached to a bug report.""",
     )
 
@@ -57,7 +57,7 @@ Use this for recordings that will be shared, e.g. attached to a bug report.""",
 async def receive_forever(args):
     """Subscribe to snoop stream and append each message as JSONL."""
     uri = args.snoop_socket
-    print(f"Connecting to {uri}...")
+    print(f"Connecting to {anonymize_text(uri) if args.anon else uri}...")
     try:
         with open(args.output, "w", encoding="utf-8") as outfile:
             async with websockets.connect(uri) as websocket:
@@ -77,7 +77,7 @@ async def receive_forever(args):
     except ConnectionRefusedError:
         print("Connection refused. Is the server running?")
     except Exception as err:  # noqa: BLE001
-        print(f"An unexpected error occurred: {err}")
+        print(f"An unexpected error occurred: {anonymize_text(str(err)) if args.anon else err}")
 
 
 def main():

@@ -6,6 +6,12 @@ from typing import Any
 
 from ..shared.models import OCPPSensorData
 
+# Limits on what one charge point can make the parser and its users store.  A
+# large home charger has at most a few hundred sensors.
+MAX_SENSORS_PER_CP = 500
+MAX_SENSOR_ID_LEN = 255
+MAX_TRANSACTIONS_PER_CP = 100
+
 
 class OCPPFilter:
     """Stateful parser for OCPP snoop messages into Home Assistant sensor data."""
@@ -17,10 +23,51 @@ class OCPPFilter:
         """Initialize the instance state."""
         self._logger = logging.getLogger(__name__)
         self._manufacturer: dict[str, object | str | None] = {}
-        # Maps (cp_id, transaction_id) -> connector/evse id so a StopTransaction
+        # Maps cp_id -> transaction_id -> connector/evse id so a StopTransaction
         # or TransactionEvent(Ended), which may not carry the connector itself,
         # can still find the idTag sensor to clear.
-        self._transaction_connector: dict[tuple[str, Any], Any] = {}
+        self._transaction_connector: dict[str, dict[Any, Any]] = {}
+        # Sensor IDs seen per charge point, and the ones already warned about.
+        self._sensor_ids: dict[str, set[str]] = {}
+        self._sensor_limit_warned: set[str] = set()
+
+    def _remember_transaction(self, cp_id: str, transaction_id: Any, connector_id: Any) -> None:
+        """Record which connector a transaction uses, dropping the oldest if there are too many."""
+        transactions = self._transaction_connector.setdefault(cp_id, {})
+        transactions.pop(transaction_id, None)  # move an active transaction to the end
+        transactions[transaction_id] = connector_id
+        if len(transactions) > MAX_TRANSACTIONS_PER_CP:
+            del transactions[next(iter(transactions))]
+
+    def _limit_sensors(self, sensors: list[OCPPSensorData]) -> list[OCPPSensorData]:
+        """Drop new sensors beyond the limit for their charge point.
+
+        Home Assistant keeps every sensor in its entity registry, so a charger
+        must not be able to create any number of them.  Known sensors always
+        pass.  The IDs are kept when a charger disconnects, since otherwise it
+        could get around the limit by reconnecting.
+        """
+        accepted = []
+        for sensor in sensors:
+            known = self._sensor_ids.setdefault(sensor.cp_id, set())
+            if sensor.unique_id not in known:
+                if (
+                    len(known) >= MAX_SENSORS_PER_CP
+                    or len(sensor.unique_id) > MAX_SENSOR_ID_LEN
+                ):
+                    if sensor.cp_id not in self._sensor_limit_warned:
+                        self._sensor_limit_warned.add(sensor.cp_id)
+                        self._logger.warning(
+                            "Ignoring new sensors for CP %s: more than %d sensors, or an ID "
+                            "longer than %d characters",
+                            sensor.cp_id,
+                            MAX_SENSORS_PER_CP,
+                            MAX_SENSOR_ID_LEN,
+                        )
+                    continue
+                known.add(sensor.unique_id)
+            accepted.append(sensor)
+        return accepted
 
     def _cached_manufacturer(self, cp_id: str) -> str | None:
         """Return normalized cache value for sensor payloads."""
@@ -37,6 +84,26 @@ class OCPPFilter:
     def filter(self, msg: Any) -> list[OCPPSensorData] | None:
         """Translate one snoop envelope into zero or more normalized sensors.
 
+        A charger controls the payload, and any field can have an unexpected
+        type.  A message that can't be parsed is logged and skipped, since an
+        exception would end the caller's snoop connection for every charger.
+        """
+        try:
+            sensors = self._filter_message(msg)
+            return self._limit_sensors(sensors) if sensors else sensors
+        except Exception as err:  # noqa: BLE001
+            self._logger.warning(
+                "Skipping OCPP message that can't be parsed (%s: %s): %r (cp_id=%s)",
+                type(err).__name__,
+                err,
+                self._field(msg, "payload"),
+                self._field(msg, "cp_id"),
+            )
+            return None
+
+    def _filter_message(self, msg: Any) -> list[OCPPSensorData] | None:
+        """Parse one snoop envelope; may raise if a field has an unexpected type.
+
         This is the protocol boundary where raw OCPP message arrays become
         stable sensor records consumed by the Home Assistant sensor platform.
         """
@@ -47,9 +114,7 @@ class OCPPFilter:
         if event in ("Connection", "Disconnection"):
             cp_id = self._field(msg, "cp_id") or "unknown"
             self._manufacturer.pop(cp_id, None)
-            self._transaction_connector = {
-                key: value for key, value in self._transaction_connector.items() if key[0] != cp_id
-            }
+            self._transaction_connector.pop(cp_id, None)
             return None
 
         if event != "Message":
@@ -66,7 +131,11 @@ class OCPPFilter:
             if match:
                 protocol = match.group(1)
             else:
-                self._logger.warning(f"Unknown OCPP protocol format: {protocol_raw!r} (cp_id={cp_id})")
+                self._logger.warning(
+                    "Unknown OCPP protocol format: %r (cp_id=%s)",
+                    protocol_raw,
+                    cp_id,
+                )
                 protocol = None
 
         ocpp = self._field(msg, "payload")
@@ -108,7 +177,12 @@ class OCPPFilter:
         elif protocol in ("2.0", "2.0.1"):
             return self._filter_ocpp20(cp_id, timestamp, ocpp)
         else:
-            self._logger.warning(f"Unsupported or unknown OCPP protocol version: {protocol_raw!r} (parsed: {protocol!r}, cp_id={cp_id})")
+            self._logger.warning(
+                "Unsupported or unknown OCPP protocol version: %r (parsed: %r, cp_id=%s)",
+                protocol_raw,
+                protocol,
+                cp_id,
+            )
             return None
 
     def _get_manufacturer(self, ocpp: list) -> str | None:
@@ -220,7 +294,11 @@ class OCPPFilter:
         payload = ocpp[3]
 
         if not isinstance(payload, dict):
-            self._logger.warning(f"OCPP 1.6 payload is not a dict: {payload!r} (cp_id={cp_id})")
+            self._logger.warning(
+                "OCPP 1.6 payload is not a dict: %r (cp_id=%s)",
+                payload,
+                cp_id,
+            )
             return None
 
         if action == "BootNotification":
@@ -257,7 +335,11 @@ class OCPPFilter:
             cable_id = payload.get("connectorId")
             status = payload.get("status")
             if status is None:
-                self._logger.warning(f"Missing 'status' in StatusNotification payload: {payload!r} (cp_id={cp_id})")
+                self._logger.warning(
+                    "Missing 'status' in StatusNotification payload: %r (cp_id=%s)",
+                    payload,
+                    cp_id,
+                )
                 return None
             topic = f"{cable_id}/status"
             unique_id = f"OCPP_{cp_id}_{cable_id}_status"
@@ -278,7 +360,11 @@ class OCPPFilter:
             connector_id = payload.get("connectorId")
             id_tag = payload.get("idTag")
             if connector_id is None or id_tag is None:
-                self._logger.warning(f"Missing 'connectorId' or 'idTag' in StartTransaction payload: {payload!r} (cp_id={cp_id})")
+                self._logger.warning(
+                    "Missing 'connectorId' or 'idTag' in StartTransaction payload: %r (cp_id=%s)",
+                    payload,
+                    cp_id,
+                )
                 return None
             return [self._new_idtag_sensor(cp_id, timestamp, connector_id, id_tag)]
 
@@ -286,10 +372,12 @@ class OCPPFilter:
             # StopTransaction.req carries transactionId but not connectorId; the
             # connector was learned earlier from StartTransaction/MeterValues.
             transaction_id = payload.get("transactionId")
-            connector_id = self._transaction_connector.pop((cp_id, transaction_id), None)
+            connector_id = self._transaction_connector.get(cp_id, {}).pop(transaction_id, None)
             if connector_id is None:
                 self._logger.warning(
-                    f"Unknown connector for StopTransaction transactionId={transaction_id!r} (cp_id={cp_id})"
+                    "Unknown connector for StopTransaction transactionId=%r (cp_id=%s)",
+                    transaction_id,
+                    cp_id,
                 )
                 return None
             return [self._new_idtag_sensor(cp_id, timestamp, connector_id, None)]
@@ -298,14 +386,18 @@ class OCPPFilter:
             messages: list[OCPPSensorData] = []
             meter_values = payload.get("meterValue") or payload.get("meterValues")
             if not isinstance(meter_values, list):
-                self._logger.warning(f"Missing or invalid 'meterValue' in MeterValues payload: {payload!r} (cp_id={cp_id})")
+                self._logger.warning(
+                    "Missing or invalid 'meterValue' in MeterValues payload: %r (cp_id=%s)",
+                    payload,
+                    cp_id,
+                )
                 return None
             connector_id = payload.get("connectorId")
             transaction_id = payload.get("transactionId")
             if connector_id is not None and transaction_id is not None:
                 # StartTransaction.req does not carry the CSMS-assigned transactionId,
                 # so learn the connector mapping here for later StopTransaction lookup.
-                self._transaction_connector[(cp_id, transaction_id)] = connector_id
+                self._remember_transaction(cp_id, transaction_id, connector_id)
             for meter_value in meter_values:
                 # Prefer per-sample timestamp when present
                 local_ts = meter_value.get("timestamp") if isinstance(meter_value, dict) else None
@@ -316,7 +408,11 @@ class OCPPFilter:
                     else None
                 )
                 if not isinstance(sampled_values, list):
-                    self._logger.warning(f"Missing or invalid 'sampledValue' in meterValue: {meter_value!r} (cp_id={cp_id})")
+                    self._logger.warning(
+                        "Missing or invalid 'sampledValue' in meterValue: %r (cp_id=%s)",
+                        meter_value,
+                        cp_id,
+                    )
                     continue
                 # Only add phase to the sensor identity if more than one phase is present
                 phases_present = {
@@ -325,7 +421,11 @@ class OCPPFilter:
                 multi_phase = len(phases_present) > 1
                 for sampled_value in sampled_values:
                     if not isinstance(sampled_value, dict):
-                        self._logger.warning(f"Invalid sampledValue entry: {sampled_value!r} (cp_id={cp_id})")
+                        self._logger.warning(
+                            "Invalid sampledValue entry: %r (cp_id=%s)",
+                            sampled_value,
+                            cp_id,
+                        )
                         continue
                     # Resolve unit and multiplier (unitOfMeasure can be a string or dict)
                     unit_obj = sampled_value.get("unitOfMeasure")
@@ -369,7 +469,11 @@ class OCPPFilter:
         payload = ocpp[3]
 
         if not isinstance(payload, dict):
-            self._logger.warning(f"OCPP 2.0.1 payload is not a dict: {payload!r} (cp_id={cp_id})")
+            self._logger.warning(
+                "OCPP 2.0.1 payload is not a dict: %r (cp_id=%s)",
+                payload,
+                cp_id,
+            )
             return None
 
         if action == "BootNotification":
@@ -409,11 +513,25 @@ class OCPPFilter:
             cable_id = payload["evseId"] if "evseId" in payload else payload.get("connectorId")
             connector_status = payload.get("connectorStatus") or payload.get("status")
             if connector_status is None:
-                self._logger.warning(f"Missing 'connectorStatus' in StatusNotification payload: {payload!r} (cp_id={cp_id})")
+                self._logger.warning(
+                    "Missing 'connectorStatus' in StatusNotification payload: %r (cp_id=%s)",
+                    payload,
+                    cp_id,
+                )
                 return None
             topic = f"{cable_id}/status"
             unique_id = f"OCPP_{cp_id}_{cable_id}_status"
             name = f"Status CP {cp_id}" if cable_id is None else f"C{cable_id} Status CP {cp_id}"
+            # Connectors are numbered from 1 within each EVSE.  Connector 1 is
+            # named after the EVSE alone, so an EVSE with one connector keeps
+            # its established sensor.  Other connectors add their number.  The
+            # name must not depend on which connectors have reported so far, or
+            # it would change after a restart.
+            connector_id = payload.get("connectorId")
+            if "evseId" in payload and str(connector_id) not in ("None", "0", "1"):
+                topic = f"{cable_id}/{connector_id}/status"
+                unique_id = f"OCPP_{cp_id}_{cable_id}_{connector_id}_status"
+                name = f"C{cable_id}-{connector_id} Status CP {cp_id}"
             return [
                 OCPPSensorData(
                     cp_id=cp_id,
@@ -433,26 +551,30 @@ class OCPPFilter:
             evse = payload.get("evse") or {}
             connector_id = evse.get("id")
             if connector_id is not None and transaction_id is not None:
-                self._transaction_connector[(cp_id, transaction_id)] = connector_id
+                self._remember_transaction(cp_id, transaction_id, connector_id)
             elif connector_id is None and transaction_id is not None:
                 # evse is optional per spec; fall back to what Started/Updated taught us.
-                connector_id = self._transaction_connector.get((cp_id, transaction_id))
+                connector_id = self._transaction_connector.get(cp_id, {}).get(transaction_id)
 
             if event_type == "Started":
                 id_token = payload.get("idToken") or {}
                 id_tag = id_token.get("idToken")
                 if connector_id is None or id_tag is None:
                     self._logger.warning(
-                        f"Missing 'evse.id' or 'idToken' in TransactionEvent(Started) payload: {payload!r} (cp_id={cp_id})"
+                        "Missing 'evse.id' or 'idToken' in TransactionEvent(Started) payload: %r (cp_id=%s)",
+                        payload,
+                        cp_id,
                     )
                     return None
                 return [self._new_idtag_sensor(cp_id, timestamp, connector_id, id_tag)]
 
             if event_type == "Ended":
-                self._transaction_connector.pop((cp_id, transaction_id), None)
+                self._transaction_connector.get(cp_id, {}).pop(transaction_id, None)
                 if connector_id is None:
                     self._logger.warning(
-                        f"Unknown connector for TransactionEvent(Ended) transactionId={transaction_id!r} (cp_id={cp_id})"
+                        "Unknown connector for TransactionEvent(Ended) transactionId=%r (cp_id=%s)",
+                        transaction_id,
+                        cp_id,
                     )
                     return None
                 return [self._new_idtag_sensor(cp_id, timestamp, connector_id, None)]
@@ -463,7 +585,11 @@ class OCPPFilter:
             messages: list[OCPPSensorData] = []
             meter_values = payload.get("meterValue") or payload.get("meterValues")
             if not isinstance(meter_values, list):
-                self._logger.warning(f"Missing or invalid 'meterValue' in MeterValues payload: {payload!r} (cp_id={cp_id})")
+                self._logger.warning(
+                    "Missing or invalid 'meterValue' in MeterValues payload: %r (cp_id=%s)",
+                    payload,
+                    cp_id,
+                )
                 return None
             evse_id = payload.get("evseId")
             for meter_value in meter_values:
@@ -476,7 +602,11 @@ class OCPPFilter:
                     else None
                 )
                 if not isinstance(sampled_values, list):
-                    self._logger.warning(f"Missing or invalid 'sampledValue' in meterValue: {meter_value!r} (cp_id={cp_id})")
+                    self._logger.warning(
+                        "Missing or invalid 'sampledValue' in meterValue: %r (cp_id=%s)",
+                        meter_value,
+                        cp_id,
+                    )
                     continue
                 # Only add phase to the sensor identity if more than one phase is present
                 phases_present = {
@@ -485,7 +615,11 @@ class OCPPFilter:
                 multi_phase = len(phases_present) > 1
                 for sampled_value in sampled_values:
                     if not isinstance(sampled_value, dict):
-                        self._logger.warning(f"Invalid sampledValue entry: {sampled_value!r} (cp_id={cp_id})")
+                        self._logger.warning(
+                            "Invalid sampledValue entry: %r (cp_id=%s)",
+                            sampled_value,
+                            cp_id,
+                        )
                         continue
                     unit_obj = sampled_value.get("unitOfMeasure")
                     measurand = sampled_value.get("measurand") or "Energy.Active.Import.Register"

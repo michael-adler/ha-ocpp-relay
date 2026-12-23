@@ -3,6 +3,7 @@
 import asyncio
 import json
 import logging
+import re
 
 import paho.mqtt.client as mqtt_client
 
@@ -11,6 +12,14 @@ from relay_server.common.types import SensorData
 # Maximum number of sensor readings buffered before the oldest are dropped.
 # Prevents unbounded memory growth when the MQTT broker is slow or unreachable.
 _MQTT_QUEUE_MAXSIZE = 1000
+
+# Characters MQTT does not allow in a topic that is published to.
+_INVALID_TOPIC_CHARS_RE = re.compile(r"[+#\x00]")
+
+
+def _valid_topic(topic: str) -> str:
+    """Replace characters that can't be published, which a charger can put in its ID."""
+    return _INVALID_TOPIC_CHARS_RE.sub("_", topic)
 
 
 class MQTTPublisher:
@@ -90,6 +99,11 @@ class MQTTPublisher:
                     await asyncio.sleep(2)
 
                 last_msg_info = self._mqtt_publish_data(data)
+            except Exception as err:  # noqa: BLE001
+                # Skip this reading.  Letting the error out would end the tool.
+                self._logger.warning(
+                    "Failed to publish sensor data (%s: %s): %s", type(err).__name__, err, data
+                )
             finally:
                 self._queue.task_done()
 
@@ -178,12 +192,12 @@ class MQTTPublisher:
 
     def _mqtt_state_topic(self, data: SensorData) -> str:
         """Build state topic for a sensor payload."""
-        return f"ocpp/{data.cp_id}/{data.topic}/state"
+        return _valid_topic(f"ocpp/{data.cp_id}/{data.topic}/state")
 
     def _mqtt_discover(self, data: SensorData):
         """Publish Home Assistant discovery message for one sensor."""
         state_topic = self._mqtt_state_topic(data)
-        topic = f"{self._topic_prefix}/device/ocpp/{data.unique_id}/config"
+        topic = _valid_topic(f"{self._topic_prefix}/device/ocpp/{data.unique_id}/config")
 
         if topic in self._published_discoveries:
             return None

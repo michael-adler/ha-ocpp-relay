@@ -104,7 +104,7 @@ def add_anon_argument(parser: argparse.ArgumentParser) -> None:
         "--anon", action="store_true",
         help="""Mask idTags (RFID card numbers), charge point IDs, charger serial and SIM
 numbers, and URL credentials in all log output. Each value is replaced with a short
-stable hash so different cards and chargers remain distinguishable.""",
+code so different cards and chargers remain distinguishable. Codes change on every run.""",
     )
 
 

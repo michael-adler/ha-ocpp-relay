@@ -1,7 +1,9 @@
 """Verify idTag masking in payloads, free text and log records."""
 
+import hashlib
 import json
 import logging
+import time
 
 import pytest
 
@@ -25,7 +27,10 @@ CP_ID = "AE0012345678901234"
 
 
 @pytest.fixture(autouse=True)
-def _fresh_registry():
+def _fresh_state(monkeypatch):
+    # Codes are only 4 hex digits, so with a random key two different values
+    # could occasionally collide.  A fixed key keeps the tests deterministic.
+    monkeypatch.setattr(anonymize, "_HASH_KEY", b"test key")
     clear_registered_identifiers()
     yield
     clear_registered_identifiers()
@@ -38,6 +43,16 @@ def test_mask_is_stable_distinct_and_idempotent():
     assert TAG not in masked
     assert mask_id_tag(masked) == masked
     assert mask_id_tag("") == ""
+
+
+def test_mask_depends_on_secret_key(monkeypatch):
+    """Without the key, hashing candidate values must not reproduce the codes."""
+    tags = [f"{i:04d}" for i in range(20)]
+    before = [mask_id_tag(t) for t in tags]
+    unkeyed = [f"anon-tag-{hashlib.sha256(t.encode()).hexdigest()[:4]}" for t in tags]
+    assert before != unkeyed
+    monkeypatch.setattr(anonymize, "_HASH_KEY", b"another key")
+    assert [mask_id_tag(t) for t in tags] != before
 
 
 def test_payload_ocpp16_and_201():
@@ -227,3 +242,209 @@ def test_truncated_frame_preview_keeps_only_frame_start():
     # Complete previews are masked normally, not shortened.
     full = '''> TEXT '[2, "a1", "Authorize", {"idTag": "050CCD9E810000"}]' [51 bytes]'''
     assert anonymize_text(full) == full.replace("050CCD9E810000", mask_id_tag("050CCD9E810000"))
+
+
+def test_payload_with_non_string_keys():
+    payload = {1: 2, None: "x", "idTag": TAG}
+    assert anonymize_payload(payload) == {1: 2, None: "x", "idTag": mask_id_tag(TAG)}
+
+
+def test_registry_flood_does_not_block_new_ids():
+    for i in range(5000):
+        register_identifier(f"junk{i:05d}")
+    register_identifier(CP_ID)
+    assert CP_ID not in anonymize_text(f"Charge point connected: {CP_ID}")
+    assert len(anonymize._registry._values) == anonymize._MAX_REGISTERED
+
+
+def test_reregistering_keeps_id_masked_during_flood():
+    register_identifier(CP_ID)
+    for i in range(1000):
+        register_identifier(f"junk{i:05d}")
+        if i % 50 == 0:
+            register_identifier(CP_ID)
+    assert CP_ID not in anonymize_text(f"Relayed for CP {CP_ID}")
+
+
+def test_overlong_values_not_registered():
+    register_identifier("x" * (anonymize.MAX_IDENTIFIER_LEN + 1))
+    assert not anonymize._registry._values
+
+
+def test_masking_long_word_is_not_quadratic():
+    # Quadratic matching takes about half a minute at this length.
+    start = time.perf_counter()
+    anonymize_text("a" * anonymize.MAX_LOG_LEN)
+    assert time.perf_counter() - start < 5
+
+
+@pytest.mark.parametrize("as_args", [False, True])
+def test_huge_log_message_is_masked_quickly_and_shortened(as_args):
+    # Identifiers chosen to make the registry pattern slow on runs of dashes.
+    for i in range(100):
+        register_identifier("-" * (27 + i) + "z")
+    frame = [{"idTag": TAG}, "-" * 2**20]
+    rec = _record("Malformed: %r", frame) if as_args else _record(f"Malformed: {frame!r}")
+    start = time.perf_counter()
+    IdentifierMaskingFilter().filter(rec)
+    assert time.perf_counter() - start < 5
+    message = rec.getMessage()
+    assert TAG not in message
+    assert mask_id_tag(TAG) in message
+    assert len(message) <= anonymize.MAX_LOG_LEN
+    assert "[truncated, " in message
+    # A second filter, e.g. on a handler, leaves the message alone.
+    IdentifierMaskingFilter().filter(rec)
+    assert rec.getMessage() == message
+
+
+@pytest.mark.parametrize("form", ['{"idTag": "%s"}', "for CP %s now", "wss://user:%s@host/"])
+def test_cut_inside_a_value_does_not_leak_it(form):
+    secret = CP_ID
+    register_identifier(secret)
+    text = form % secret
+    # Place the cut at every position in and around the value.
+    for offset in range(len(text) + 1):
+        padding = " " * (anonymize.MAX_LOG_LEN - offset)
+        rec = _record(padding + text + " " * 100)
+        IdentifierMaskingFilter().filter(rec)
+        assert secret[:4] not in rec.getMessage(), offset
+
+
+def test_long_message_without_identifiers_is_untouched_below_limit():
+    text = "x " * (anonymize.MAX_LOG_LEN // 2)
+    rec = _record(text)
+    IdentifierMaskingFilter().filter(rec)
+    assert rec.getMessage() == text
+
+
+SECRET = "s3cret,K'ey\"@9"
+
+SECRET_FRAMES = [
+    [2, "1", "ChangeConfiguration", {"key": "AuthorizationKey", "value": SECRET}],
+    [2, "1", "ChangeConfiguration", {"value": SECRET, "key": "WifiPassword"}],
+    [3, "1", {"configurationKey": [
+        {"key": "HeartbeatInterval", "readonly": False, "value": "300"},
+        {"key": "AuthorizationKey", "readonly": False, "value": SECRET},
+    ]}],
+    [2, "1", "SetVariables", {"setVariableData": [
+        {"attributeValue": SECRET, "component": {"name": "SecurityCtrlr"},
+         "variable": {"name": "BasicAuthPassword"}},
+    ]}],
+    [2, "1", "NotifyReport", {"reportData": [
+        {"component": {"name": "SecurityCtrlr"}, "variable": {"name": "BasicAuthPassword"},
+         "variableAttribute": [{"type": "Actual", "value": SECRET}]},
+    ]}],
+    [2, "1", "SetNetworkProfile", {"connectionData": {"apn": {"apnPassword": SECRET}}}],
+    [2, "1", "GetDiagnostics", {"location": "ftp://ftpuser:s3cret@9@files.example/x"}],
+    [2, "1", "DataTransfer", {"vendorId": "V", "data": json.dumps({"password": SECRET})}],
+]
+
+
+@pytest.mark.parametrize("frame", SECRET_FRAMES, ids=lambda f: str(f[2])[:20])
+def test_secrets_masked_in_recordings_and_logs(frame):
+    original = json.dumps(frame)
+    outputs = [json.dumps(anonymize_payload(frame))]
+    for arg in (anonymize.JsonLog(frame), frame):
+        rec = _record("frame %s for %s", arg, "CP")
+        IdentifierMaskingFilter().filter(rec)
+        outputs.append(rec.getMessage())
+    for text in outputs:
+        assert "s3cret" not in text and "ftpuser" not in text and "ey" not in text.replace(
+            "Key", "").replace("key", ""), text
+        assert "***" in text
+    assert json.dumps(frame) == original  # input untouched
+
+
+def test_harmless_settings_are_kept():
+    frame = [3, "1", {"configurationKey": [
+        {"key": "HeartbeatInterval", "readonly": False, "value": "300"},
+        {"key": "AuthorizationKey", "readonly": False},
+        {"key": "MeterValueSampleInterval", "readonly": False, "value": "60"},
+    ]}]
+    assert anonymize_payload(frame) == frame
+    assert anonymize_text(json.dumps(frame)) == json.dumps(frame)
+
+
+@pytest.mark.parametrize("text", [
+    '[2, "1", "ChangeConfiguration", {"key": "AuthorizationKey", "value": "s3cret\\"x"}]',
+    "key='AuthorizationKey' value='s3cret'",
+    "variables=[SecurityCtrlr/BasicAuthPassword='s3cret']",
+    '"data": "{\\"password\\": \\"s3cret\\"}"',
+    "wss://h/path?password=s3cret&x=1",
+    "location='ftp://u:s3cret@host/x'",
+    '"location": "ftp:\\/\\/u:s3cret@host\\/x"',
+    "> Authorization: Basic s3cret",
+])
+def test_secrets_masked_in_text(text):
+    masked = anonymize_text(text)
+    assert "s3cret" not in masked, masked
+    assert "***" in masked
+    assert anonymize_text(masked) == masked
+
+
+@pytest.mark.parametrize("tag, field", [
+    (12345678, "12345678"), ("AB/CD1234", "AB/CD1234"),
+])
+def test_numeric_and_slash_tags(tag, field):
+    frame = [2, "1", "Authorize", {"idTag": tag}]
+    expected = mask_id_tag(field)
+    assert anonymize_payload(frame)[3]["idTag"] == expected
+    raw = json.dumps(frame).replace("/", "\\/")
+    assert expected in anonymize_text(raw) and field not in anonymize_text(raw)
+
+
+def test_tags_inside_json_strings():
+    inner = {"idTag": TAG, "more": json.dumps({"idToken": OTHER_TAG})}
+    frame = [2, "1", "DataTransfer", {"vendorId": "V", "data": json.dumps(inner)}]
+    for text in (json.dumps(anonymize_payload(frame)), anonymize_text(json.dumps(frame))):
+        assert TAG not in text and OTHER_TAG not in text
+        assert mask_id_tag(TAG) in text and mask_id_tag(OTHER_TAG) in text
+    # A string without anything to mask keeps its exact formatting.
+    plain = [2, "1", "DataTransfer", {"data": '{"a":1,  "b":[ ]}'}]
+    assert anonymize_payload(plain) == plain
+
+
+def test_unmaskable_arguments_do_not_raise():
+    deep = TAG
+    for _ in range(100_000):
+        deep = [deep]
+    for arg in (deep, anonymize.JsonLog(deep), {"idTag": "\ud800"}):
+        rec = _record("frame %s for %s", arg, "CP")
+        assert IdentifierMaskingFilter().filter(rec)
+        assert TAG not in rec.getMessage()
+
+
+HOSTILE = {
+    name: unit for name, unit in {
+        "letters": "a", "digits": "1", "spaces": " ", "dashes": "-", "backslashes": "\\",
+        "quotes": "\"", "escaped quotes": "\\\"", "idTag": "idTag", "idTag spaces": "idTag" + " " * 50,
+        "idTag open": "idTag='", "idTag slashes": "idTag=\"\\/", "cp_id": "cp_id=\"\\/ ",
+        "password": "password", "password open": "password='", "password mixed": "password=\"\\\"",
+        "password eq": "password=", "password spaces": "password" + " " * 50,
+        "password quote": "password\"", "password value": "password\" value", "value": "value",
+        "password gap": "password\"" + "," * 99, "password val open": "password\" value='",
+        "urls": "://", "url users": "://a:b", "url at": "://@", "at": "@", "escaped url": ":\\/\\/a",
+        "auth": "authorization: ", "auth basic": "authorization: basic ", "get": "GET /", "get segs": "/a",
+        "sensor": "unique_id='a_idtag', ", "sensor name": "unique_id='a_idtag', name='",
+    }.items()
+}
+
+
+@pytest.mark.parametrize("prefix", ["", "password=\"", "idTag=\"", "GET ", "://", "unique_id='"])
+def test_masking_time_is_linear(prefix):
+    """Doubling hostile input must not quadruple the masking time."""
+    def seconds(unit, length):
+        text = prefix + (unit * (length // len(unit) + 1))[:length]
+        best = float("inf")
+        for _ in range(3):
+            start = time.perf_counter()
+            anonymize_text(text)
+            best = min(best, time.perf_counter() - start)
+        return best
+
+    for name, unit in HOSTILE.items():
+        short, long = seconds(unit, 8_000), seconds(unit, 32_000)
+        # Four times the input: about 4x if linear, 16x if quadratic.  The
+        # constant absorbs timer noise on very fast cases.
+        assert long < 8 * short + 0.02, (prefix, name, short, long)

@@ -70,7 +70,8 @@ mid-session to learn the CP's identity without waiting for the CP to reboot.
 If no cached ``BootNotification`` is available the request is left unanswered.
 
 ``TriggerMessage(requestedMessage=StatusNotification)``: the most recent
-``StatusNotification`` seen from the CP is cached per connector ID.  If the
+``StatusNotification`` seen from the CP is cached per connector (OCPP 2.0.1:
+per EVSE and connector, requested with ``evse`` instead of ``connectorId``).  If the
 request includes ``connectorId=0`` (or omits ``connectorId``), all cached
 connector statuses are re-sent as individual CALLs with fresh message IDs and
 the request is accepted.  If ``connectorId`` is greater than 0, only the
@@ -114,6 +115,7 @@ from typing import Optional
 import websockets
 import websockets.exceptions
 
+from custom_components.ha_ocpp_relay.shared import packet_cache
 from relay_server.cli.common import add_anon_argument, apply_yaml_section_defaults, configure_logging
 from relay_server.common.types import MessageData
 
@@ -294,7 +296,7 @@ class _CPState:
     csms_task: Optional[asyncio.Task] = None
     heartbeat_interval: float = _HEARTBEAT_DEFAULT
     boot_msg_id: Optional[str] = None
-    packet_cache: dict[str, list] = field(default_factory=dict)  # "BootNotification" or "StatusNotification:{id}" -> CALL frame
+    packet_cache: dict[str, list] = field(default_factory=dict)  # see shared/packet_cache.py -> CALL frame
 
 
 class _Forwarder:
@@ -402,18 +404,14 @@ class _Forwarder:
 
         if state.csms_task and not state.csms_task.done():
             try:
-                state.send_queue.put_nowait(json.dumps(payload))
+                raw = json.dumps(payload)
+                state.send_queue.put_nowait(raw)
                 self._log.debug("Queued %s id=%s from %s", action, payload[1], cp_id)
                 if action == "BootNotification":
                     state.boot_msg_id = payload[1]
-                    state.packet_cache["BootNotification"] = payload
-                elif action == "StatusNotification" and len(payload) > 3 and isinstance(payload[3], dict):
-                    sn = payload[3]
-                    if state.protocol and state.protocol.startswith("OCPP2"):
-                        connector_id = sn.get("evseId", 0)
-                    else:
-                        connector_id = sn.get("connectorId", 0)
-                    state.packet_cache[f"StatusNotification:{connector_id}"] = payload
+                key = packet_cache.cache_key(payload)
+                if key is not None:
+                    packet_cache.store(state.packet_cache, key, payload, len(raw))
             except asyncio.QueueFull:
                 self._log.warning("Queue full for %s, dropping %s", cp_id, action)
 
@@ -629,19 +627,10 @@ class _Forwarder:
             state = self._cp.get(cp_id)
             if state is None:
                 return
-            if state.protocol and state.protocol.startswith("OCPP2"):
-                evse = payload.get("evse") if isinstance(payload, dict) else None
-                connector_id = evse.get("id", 0) if isinstance(evse, dict) else 0
-            else:
-                connector_id = payload.get("connectorId", 0) if isinstance(payload, dict) else 0
-            if connector_id == 0:
-                frames_to_send = [v for k, v in state.packet_cache.items() if k.startswith("StatusNotification:")]
-            else:
-                cached = state.packet_cache.get(f"StatusNotification:{connector_id}")
-                frames_to_send = [cached] if cached is not None else []
+            connector_id, frames_to_send = self._requested_statuses(payload, state.packet_cache)
             if not frames_to_send:
                 self._log.debug(
-                    "CSMS TriggerMessage(StatusNotification, connectorId=%s) for %s: no cached status, leaving unanswered",
+                    "CSMS TriggerMessage(StatusNotification, %s) for %s: no cached status, leaving unanswered",
                     connector_id, cp_id,
                 )
                 return
@@ -662,6 +651,26 @@ class _Forwarder:
 
         else:
             self._log.debug("CSMS CALL TriggerMessage(%s) for %s, no response (waiting for CP)", requested, cp_id)
+
+    @staticmethod
+    def _requested_statuses(request: dict, cache: dict[str, list]) -> tuple[str, list[list]]:
+        """Return a label for the requested connector and the matching cached frames.
+
+        OCPP 1.6 requests name a connectorId.  OCPP 2.0.1 requests name an evse
+        with an id and optionally a connectorId.  Zero or absent means all.
+        """
+        statuses = [v for k, v in cache.items() if k.startswith(packet_cache.STATUS_PREFIX)]
+        evse = request.get("evse")
+        if isinstance(evse, dict):
+            wanted = {"evseId": evse.get("id", 0), "connectorId": evse.get("connectorId", 0)}
+        else:
+            wanted = {"connectorId": request.get("connectorId", 0)}
+        wanted = {name: value for name, value in wanted.items() if value != 0}
+        label = ", ".join(f"{name}={value}" for name, value in wanted.items()) or "all"
+        return label, [
+            frame for frame in statuses
+            if all(str(frame[3].get(name, 0)) == str(value) for name, value in wanted.items())
+        ]
 
     @staticmethod
     def _synthesize_response(action: str, msg_id: str) -> list | None:

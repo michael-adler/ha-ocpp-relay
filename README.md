@@ -68,11 +68,12 @@ Bug reports on GitHub are public. The integration automatically masks personal i
 
 - **idTags** (RFID card numbers and similar user tokens) are replaced with a code such as `anon-tag-9ba6`.
 - **Charger identifiers** are replaced with a code such as `anon-id-65a1`. This covers the charge point ID, which is often the charger's serial number, wherever it appears, including in URLs, sensor IDs and MQTT topics. It also covers the serial-number and SIM card (ICCID, IMSI) fields of BootNotification messages.
-- **Credentials embedded in URLs**, such as `wss://user:password@host/...`, are replaced with `***`.
+- **Credentials embedded in URLs**, such as `wss://user:password@host/...` or `ftp://user:password@host/...`, are replaced with `***`.
+- **Secret settings**, such as `AuthorizationKey` and any setting whose name contains a word like `password` or `secret`, have their value replaced with `***`.
 
-The same value always produces the same code, so two cards or two chargers can still be told apart in the log, but a code cannot be turned back into the original value.
+Within a log, the same value produces the same code, so two cards or two chargers can still be told apart. The codes are derived using a random key that is never logged or stored, so they cannot be turned back into the original values. The key changes each time Home Assistant or a command-line tool starts, so codes can't be matched between logs from before and after a restart, or between the output of separate tools.
 
-Review the log before posting, and replace anything you consider private. For most users, the automatic obfuscation is sufficient.
+Masking can't recognize everything. In particular, chargers can send vendor-specific data in `DataTransfer` messages, in formats that may contain a card number or other private value in a form the integration doesn't know. Review the log before posting, and replace anything you consider private. For most users, the automatic obfuscation is sufficient.
 
 ### What to include in a report
 

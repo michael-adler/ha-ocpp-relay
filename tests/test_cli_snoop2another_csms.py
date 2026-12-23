@@ -375,7 +375,7 @@ async def test_status_notification_cache_cleared_on_restart():
 
 
 async def test_status_notification_cached_by_evse_id_for_ocpp2():
-    """For OCPP 2.0.1, StatusNotification is cached under evseId, not connectorId."""
+    """For OCPP 2.0.1, StatusNotification is cached under both evseId and connectorId."""
     fw = _forwarder()
     state = _state_with_task("CP-01", protocol="OCPP2.0.1")
     fw._cp["CP-01"] = state
@@ -384,9 +384,7 @@ async def test_status_notification_cached_by_evse_id_for_ocpp2():
     msg = MessageData(event="Message", sender="CP", protocol="OCPP2.0.1", cp_id="CP-01", payload=sn)
     await fw._dispatch(msg)
 
-    assert "StatusNotification:1" in state.packet_cache
-    assert state.packet_cache["StatusNotification:1"] == sn
-    assert "StatusNotification:0" not in state.packet_cache   # connectorId=1 must not be stored as key 0
+    assert state.packet_cache == {"StatusNotification:1:1": sn}
     await _cancel(state)
 
 
@@ -521,4 +519,39 @@ async def test_trigger_status_notification_ocpp2_specific_evse():
     queued = json.loads(state.send_queue.get_nowait())
     assert queued[3]["evseId"] == 2
     assert state.send_queue.empty()
+    await _cancel(state)
+
+
+@pytest.mark.parametrize("protocol", ["OCPP2.0.1", "ocpp2.0.1"])
+@pytest.mark.parametrize("evse, expected", [
+    ({"id": 1}, {(1, 1), (1, 2)}),
+    ({"id": 1, "connectorId": 2}, {(1, 2)}),
+    ({"id": 2}, {(2, 1)}),
+    ({"id": 0}, {(1, 1), (1, 2), (2, 1)}),
+    ({"id": 3}, set()),
+])
+async def test_ocpp2_connectors_are_cached_and_requested_by_evse(protocol, evse, expected):
+    """Connector 1 of EVSE 2 must not replace connector 1 of EVSE 1."""
+    fw = _forwarder()
+    state = _state_with_task("CP-01", protocol=protocol)
+    fw._cp["CP-01"] = state
+    for evse_id, connector_id in ((1, 1), (1, 2), (2, 1)):
+        await fw._dispatch(MessageData(
+            event="Message", sender="CP", protocol=protocol, cp_id="CP-01",
+            payload=[2, f"{evse_id}-{connector_id}", "StatusNotification", {
+                "evseId": evse_id, "connectorId": connector_id, "connectorStatus": "Available",
+            }],
+        ))
+    while not state.send_queue.empty():
+        state.send_queue.get_nowait()
+
+    ws = _FakeWebSocket([[2, "t", "TriggerMessage", {"requestedMessage": "StatusNotification", "evse": evse}]])
+    await fw._csms_recv_loop("CP-01", ws)
+
+    sent = set()
+    while not state.send_queue.empty():
+        payload = json.loads(state.send_queue.get_nowait())[3]
+        sent.add((payload["evseId"], payload["connectorId"]))
+    assert sent == expected
+    assert bool(ws.sent) == bool(expected)
     await _cancel(state)
