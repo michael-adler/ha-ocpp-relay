@@ -22,7 +22,11 @@ if HAVE_PYTEST_SOCKET:
         # socket.socket.connect() to "127.0.0.1" before every test, which still
         # rejects "::1" (IPv6 localhost) and whatever else "localhost" resolves
         # to first on the runner. Reopen it to every host for this test too.
-        pytest_socket.socket_allow_hosts(["0.0.0.0/0", "::/0"], allow_unix_socket=True)
+        # Loopback is listed explicitly because older pytest-socket releases
+        # (e.g. 0.7.0) don't understand networks and match entries literally.
+        pytest_socket.socket_allow_hosts(
+            ["127.0.0.1", "::1", "0.0.0.0/0", "::/0"], allow_unix_socket=True
+        )
 
 else:
 

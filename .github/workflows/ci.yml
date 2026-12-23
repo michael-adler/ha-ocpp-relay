@@ -32,14 +32,18 @@ jobs:
       - name: Pick pytest-homeassistant-custom-component version with a stable HA core
         id: ha_test_version
         run: |
-          version=$(python3 .github/scripts/pick_ha_test_version.py)
-          echo "Selected pytest-homeassistant-custom-component==$version"
-          echo "version=$version" >> "$GITHUB_OUTPUT"
+          versions=$(python3 .github/scripts/pick_ha_test_version.py)
+          echo "$versions"
+          echo "$versions" >> "$GITHUB_OUTPUT"
 
+      # Home Assistant's metadata leaves some transitive dependencies (such as
+      # habluetooth) unpinned. Its constraints file has the versions it was
+      # tested with, so newer incompatible releases don't break the tests.
       - name: Install package and test deps
         run: |
           python -m pip install --upgrade pip
           python -m pip install '.[dev,ha-test]' \
+            -c "https://raw.githubusercontent.com/home-assistant/core/${{ steps.ha_test_version.outputs.ha_version }}/homeassistant/package_constraints.txt" \
             "pytest-homeassistant-custom-component==${{ steps.ha_test_version.outputs.version }}"
 
       - name: Wait for Mosquitto on port 8583

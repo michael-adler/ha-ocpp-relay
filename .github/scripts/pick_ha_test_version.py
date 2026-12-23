@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Print the newest pytest-homeassistant-custom-component release that pins a
-stable (non-beta/rc/dev) homeassistant core version.
+stable (non-beta/rc/dev) homeassistant core version, and that core version, as
+"version=..." and "ha_version=..." lines suitable for $GITHUB_OUTPUT.
 
 pytest-homeassistant-custom-component's own version numbers don't indicate
 whether the homeassistant core they pin is a beta, so pip's resolver can't
@@ -51,7 +52,8 @@ def main():
         info = fetch_json(f"https://pypi.org/pypi/{PACKAGE}/{version}/json")["info"]
         pinned_ha = ha_pin(info.get("requires_dist"))
         if pinned_ha and is_stable(pinned_ha):
-            print(version)
+            print(f"version={version}")
+            print(f"ha_version={pinned_ha}")
             return
 
     print(f"no {PACKAGE} release pinning a stable homeassistant found", file=sys.stderr)
