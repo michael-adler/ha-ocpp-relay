@@ -11,7 +11,7 @@ from urllib.parse import urlparse
 from homeassistant.components.sensor import SensorDeviceClass, SensorEntity, SensorStateClass
 from homeassistant.helpers.restore_state import RestoreEntity
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant, callback
+from homeassistant.core import HomeAssistant, State, callback
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.entity import DeviceInfo, EntityCategory
@@ -189,6 +189,7 @@ class OCPPSensorEntity(SensorEntity, RestoreEntity):
                     self._attr_name = sensor.name
                     if sensor.device_class == "energy":
                         self._restore_on_unavailable = True
+                    self._remember_live_value()
                 self.async_write_ha_state()
 
         self._unsub = async_dispatcher_connect(
@@ -202,9 +203,15 @@ class OCPPSensorEntity(SensorEntity, RestoreEntity):
         # first StatusNotification, sending TriggerMessage, and capturing the MeterValues
         # response — during which live values are not yet available.
         last_state = await self.async_get_last_state()
-        if last_state is None:
-            return
+        if last_state is not None:
+            self._load_restored_state(last_state)
 
+        # The reading that created this entity arrived before the subscription
+        # above.  It is newer than the restored state, so it goes last.
+        self._remember_live_value()
+
+    def _load_restored_state(self, last_state: State) -> None:
+        """Set the fallback value and metadata from the state before HA started."""
         last_attrs = dict(last_state.attributes)
         self._restored_device_class = last_attrs.get("device_class")
         self._restored_state_class = last_attrs.get("state_class")
@@ -222,6 +229,26 @@ class OCPPSensorEntity(SensorEntity, RestoreEntity):
 
         if self._restore_on_unavailable and last_state.state not in (None, "unknown", "unavailable"):
             self._restored_value = last_state.state
+
+    def _remember_live_value(self) -> None:
+        """Keep the live reading as the value to show once the charge point disconnects.
+
+        Without this, the sensor would go back to its value from when HA started.
+        For an energy meter that is a drop followed by a rise on reconnect, which
+        a utility meter counts as consumption.
+        """
+        sensor = self._sensor
+        if sensor is None or not self._restore_on_unavailable:
+            return
+        value = self.native_value
+        if value is None:
+            return
+        self._restored_value = value
+        self._restored_device_class = self.device_class
+        self._restored_state_class = self.state_class
+        self._restored_native_unit = sensor.unit
+        self._restored_attributes = self.extra_state_attributes
+        self._restored_cp_id = sensor.cp_id
 
     async def async_will_remove_from_hass(self) -> None:
         """Disconnect dispatcher subscriptions before entity removal."""

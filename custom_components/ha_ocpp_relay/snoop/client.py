@@ -78,7 +78,7 @@ class OCPPSnoopClient:
                     # Flush stale sensor state from the previous connection so
                     # that CPs which do not reconnect go unavailable, and CPs
                     # that do reconnect start from a clean slate.
-                    self._sensors.clear()
+                    self._remove_sensors(list(self._sensors))
                     async for message in websocket:
                         await self._handle_message(message)
             except asyncio.CancelledError:
@@ -125,9 +125,22 @@ class OCPPSnoopClient:
         RestoreEntity (vendor, firmware, energy) will continue to show their
         last value from HA state storage; all others will become unavailable.
         """
-        stale = [uid for uid, s in self._sensors.items() if s.cp_id == cp_id]
-        for uid in stale:
+        self._remove_sensors([uid for uid, s in self._sensors.items() if s.cp_id == cp_id])
+
+    def _remove_sensors(self, unique_ids: list[str]) -> None:
+        """Remove cached sensors and have their entities update at once."""
+        for uid in unique_ids:
             del self._sensors[uid]
+        for uid in unique_ids:
+            self._notify_update(uid)
+
+    def _notify_update(self, unique_id: str) -> None:
+        """Tell an entity that its sensor has changed or was removed."""
+        async_dispatcher_send(
+            self._hass,
+            f"{SIGNAL_SENSOR_UPDATE}_{self._entry_id}",
+            unique_id,
+        )
 
     def _update_sensor(self, sensor: OCPPSensorData) -> None:
         """Store sensor state and notify entity creation/update listeners."""
@@ -141,8 +154,4 @@ class OCPPSnoopClient:
                 sensor.unique_id,
             )
 
-        async_dispatcher_send(
-            self._hass,
-            f"{SIGNAL_SENSOR_UPDATE}_{self._entry_id}",
-            sensor.unique_id,
-        )
+        self._notify_update(sensor.unique_id)

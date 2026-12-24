@@ -40,6 +40,11 @@ MAX_SNOOP_MESSAGE_LEN = 2**20
 CP_PING_INTERVAL = 20
 CP_PING_TIMEOUT = 120
 
+# Seconds between the end of a transaction and the relay's request for new meter
+# values.  This gives the charger time to finish the transaction and open its
+# contactor, so that the reading shows the final state.
+STOP_TRIGGER_DELAY = 5.0
+
 
 def basic_auth_header(username: str, password: str) -> tuple[str, str]:
     """Build an HTTP Basic auth header tuple for websocket upgrade requests."""
@@ -231,6 +236,7 @@ class OCPPRelay:
         snoop_queue: asyncio.Queue | None = None,
         csms_ssl_context: ssl.SSLContext | None = None,
         boot_trigger_deadline: tuple[float, float] = (25.0, 35.0),
+        stop_trigger_delay: float = STOP_TRIGGER_DELAY,
     ) -> None:
         """Configure CP<->CSMS relay behavior for one server instance.
 
@@ -249,6 +255,8 @@ class OCPPRelay:
                 TriggerMessage(BootNotification).  A compliant CP sends one
                 immediately; the deadline only matters for non-compliant CPs.
                 Randomised to avoid thundering-herd bursts on reconnect.
+            stop_trigger_delay: Seconds to wait after a transaction ends before
+                sending TriggerMessage(MeterValues).
         """
         if not csms_url:
             raise ValueError("csms_url must not be empty")
@@ -259,6 +267,7 @@ class OCPPRelay:
         self._snoop_queue = snoop_queue
         self._csms_ssl_context = csms_ssl_context
         self._boot_trigger_deadline = boot_trigger_deadline
+        self._stop_trigger_delay = stop_trigger_delay
         # Per-CP state for TriggerMessage-based sensor initialization.
         # pending_ids: TriggerMessage unique-ids sent by relay, not yet acknowledged.
         # awaiting: True after Accepted, until the next MeterValues is captured.
@@ -360,6 +369,34 @@ class OCPPRelay:
             state["pending_ids"].discard(msg_id)
             self._logger.warning("Failed to send TriggerMessage to CP %s: %s", cp_id, err)
 
+    @staticmethod
+    def _ends_transaction(json_message: list) -> bool:
+        """Return True for the CP message that ends a transaction, in any OCPP version."""
+        if json_message[0] != 2:
+            return False
+        if json_message[2] == "StopTransaction":
+            return True
+        return (
+            json_message[2] == "TransactionEvent"
+            and len(json_message) >= 4
+            and isinstance(json_message[3], dict)
+            and json_message[3].get("eventType") == "Ended"
+        )
+
+    async def _send_stop_trigger(self, cp_ws, cp_id: str, state: dict) -> None:
+        """Request meter values shortly after a transaction ends.
+
+        Many chargers send meter values only during a transaction.  If one ends
+        while the car is charging, the last power and current readings would
+        otherwise be shown until the next transaction.
+        """
+        await asyncio.sleep(self._stop_trigger_delay)
+        state["stop_trigger_pending"] = False
+        # The state is replaced when the CP disconnects and reconnects.
+        if self._trigger_state.get(cp_id) is state:
+            register_identifier(cp_id)  # keep it masked in the log lines
+            await self._send_trigger_message(cp_ws, cp_id)
+
     def _process_cp_to_cpms_frame(self, json_message: list, cp_id: str, cp_ws) -> tuple[bool, bool]:
         """Observe every CP→CSMS frame to drive sensor initialization via TriggerMessage.
 
@@ -387,6 +424,17 @@ class OCPPRelay:
                 task = asyncio.create_task(self._send_trigger_message(cp_ws, cp_id))
                 self._background_tasks.add(task)
                 task.add_done_callback(self._background_tasks.discard)
+
+        # A charger may send several queued StopTransactions; one request is enough.
+        if (
+            state is not None
+            and self._ends_transaction(json_message)
+            and not state.get("stop_trigger_pending")
+        ):
+            state["stop_trigger_pending"] = True
+            task = asyncio.create_task(self._send_stop_trigger(cp_ws, cp_id, state))
+            self._background_tasks.add(task)
+            task.add_done_callback(self._background_tasks.discard)
 
         # Drop CALLRESULT/CALLERROR for the relay-initiated TriggerMessage(BootNotification).
         # The CPMS never issued this request so it must not see the response.

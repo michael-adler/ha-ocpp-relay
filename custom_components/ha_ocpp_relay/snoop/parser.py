@@ -1,5 +1,6 @@
 """Parser that converts snooped OCPP payloads into normalized Home Assistant sensors."""
 
+from datetime import datetime, timezone
 import logging
 import re
 from typing import Any
@@ -30,6 +31,8 @@ class OCPPFilter:
         # Sensor IDs seen per charge point, and the ones already warned about.
         self._sensor_ids: dict[str, set[str]] = {}
         self._sensor_limit_warned: set[str] = set()
+        # Sensor ID -> sample time and value of the latest energy reading.
+        self._latest_energy: dict[str, tuple[datetime, float]] = {}
 
     def _remember_transaction(self, cp_id: str, transaction_id: Any, connector_id: Any) -> None:
         """Record which connector a transaction uses, dropping the oldest if there are too many."""
@@ -69,6 +72,40 @@ class OCPPFilter:
             accepted.append(sensor)
         return accepted
 
+    def _drop_late_energy(self, sensors: list[OCPPSensorData]) -> list[OCPPSensorData]:
+        """Drop energy readings that were sampled before one already seen.
+
+        Some chargers send clock-aligned readings several seconds late, after
+        newer periodic ones.  The meter would seem to go backward and then rise
+        again, which Home Assistant can count as consumption.  A reading must be
+        both older and lower to be dropped, so a charger whose clock is set back
+        keeps working.  The latest readings are kept when a charger disconnects,
+        since it may send queued old readings after it reconnects.
+        """
+        accepted = []
+        for sensor in sensors:
+            if sensor.device_class == "energy":
+                try:
+                    sampled = datetime.fromisoformat(str(sensor.timestamp).replace("Z", "+00:00"))
+                    value = float(sensor.value)
+                except (TypeError, ValueError):
+                    accepted.append(sensor)
+                    continue
+                if sampled.tzinfo is None:
+                    sampled = sampled.replace(tzinfo=timezone.utc)
+                latest = self._latest_energy.get(sensor.unique_id)
+                if latest is not None and sampled < latest[0] and value < latest[1]:
+                    self._logger.debug(
+                        "Ignoring late energy reading %s from %s for CP %s",
+                        value,
+                        sensor.timestamp,
+                        sensor.cp_id,
+                    )
+                    continue
+                self._latest_energy[sensor.unique_id] = (sampled, value)
+            accepted.append(sensor)
+        return accepted
+
     def _cached_manufacturer(self, cp_id: str) -> str | None:
         """Return normalized cache value for sensor payloads."""
         value = self._manufacturer.get(cp_id, self._MANUFACTURER_UNSET)
@@ -90,7 +127,7 @@ class OCPPFilter:
         """
         try:
             sensors = self._filter_message(msg)
-            return self._limit_sensors(sensors) if sensors else sensors
+            return self._drop_late_energy(self._limit_sensors(sensors)) if sensors else sensors
         except Exception as err:  # noqa: BLE001
             self._logger.warning(
                 "Skipping OCPP message that can't be parsed (%s: %s): %r (cp_id=%s)",
