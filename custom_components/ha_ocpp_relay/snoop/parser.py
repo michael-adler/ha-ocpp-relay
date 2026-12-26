@@ -12,6 +12,15 @@ from ..shared.models import OCPPSensorData
 MAX_SENSORS_PER_CP = 500
 MAX_SENSOR_ID_LEN = 255
 MAX_TRANSACTIONS_PER_CP = 100
+MAX_OCCUPIED_PER_CP = 100
+
+# Connector statuses that mean no cable is plugged in.  "Unavailable" and
+# "Faulted" are in neither set, since a cable can be plugged in or not.
+FREE_STATUSES = frozenset({"Available", "Reserved"})
+OCCUPIED_STATUSES = frozenset({
+    "Preparing", "Charging", "SuspendedEV", "SuspendedEVSE", "Finishing",  # OCPP 1.6
+    "Occupied",  # OCPP 2.0.1
+})
 
 
 class OCPPFilter:
@@ -28,6 +37,13 @@ class OCPPFilter:
         # or TransactionEvent(Ended), which may not carry the connector itself,
         # can still find the idTag sensor to clear.
         self._transaction_connector: dict[str, dict[Any, Any]] = {}
+        # Occupied connectors per charge point, as (cable id, connector id).  The
+        # cable id is the one used in sensor IDs: the connector in OCPP 1.6 and
+        # the EVSE, which can have several connectors, in OCPP 2.0.1.
+        self._occupied: dict[str, set[tuple[Any, Any]]] = {}
+        # Cable ids per charge point whose transaction has ended but whose idTag
+        # is still shown because the cable is plugged in.
+        self._idtag_to_clear: dict[str, set[Any]] = {}
         # Sensor IDs seen per charge point, and the ones already warned about.
         self._sensor_ids: dict[str, set[str]] = {}
         self._sensor_limit_warned: set[str] = set()
@@ -41,6 +57,44 @@ class OCPPFilter:
         transactions[transaction_id] = connector_id
         if len(transactions) > MAX_TRANSACTIONS_PER_CP:
             del transactions[next(iter(transactions))]
+
+    def _is_occupied(self, cp_id: str, cable_id: Any) -> bool:
+        """Return whether a cable is known to be plugged in."""
+        return any(cable == cable_id for cable, _ in self._occupied.get(cp_id, ()))
+
+    def _start_idtag(
+        self, cp_id: str, timestamp: str, cable_id: Any, id_tag: str
+    ) -> list[OCPPSensorData]:
+        """Show the idTag of a transaction that has started."""
+        self._idtag_to_clear.get(cp_id, set()).discard(cable_id)
+        return [self._new_idtag_sensor(cp_id, timestamp, cable_id, id_tag)]
+
+    def _end_idtag(self, cp_id: str, timestamp: str, cable_id: Any) -> list[OCPPSensorData]:
+        """Clear the idTag of a transaction that has ended, once the cable is unplugged.
+
+        A charging schedule can end the transaction long before that.  Without a
+        status that shows the connector is occupied, the idTag is cleared now.
+        """
+        if self._is_occupied(cp_id, cable_id):
+            self._idtag_to_clear.setdefault(cp_id, set()).add(cable_id)
+            return []
+        return [self._new_idtag_sensor(cp_id, timestamp, cable_id, None)]
+
+    def _update_occupied(
+        self, cp_id: str, timestamp: str, cable_id: Any, connector_id: Any, status: Any
+    ) -> list[OCPPSensorData]:
+        """Record a connector status; return the cleared idTag sensor if the cable was unplugged."""
+        occupied = self._occupied.setdefault(cp_id, set())
+        if status in OCCUPIED_STATUSES:
+            if len(occupied) < MAX_OCCUPIED_PER_CP:
+                occupied.add((cable_id, connector_id))
+        elif status in FREE_STATUSES:
+            occupied.discard((cable_id, connector_id))
+            to_clear = self._idtag_to_clear.get(cp_id, set())
+            if cable_id in to_clear and not self._is_occupied(cp_id, cable_id):
+                to_clear.remove(cable_id)
+                return [self._new_idtag_sensor(cp_id, timestamp, cable_id, None)]
+        return []
 
     def _limit_sensors(self, sensors: list[OCPPSensorData]) -> list[OCPPSensorData]:
         """Drop new sensors beyond the limit for their charge point.
@@ -152,6 +206,8 @@ class OCPPFilter:
             cp_id = self._field(msg, "cp_id") or "unknown"
             self._manufacturer.pop(cp_id, None)
             self._transaction_connector.pop(cp_id, None)
+            self._occupied.pop(cp_id, None)
+            self._idtag_to_clear.pop(cp_id, None)
             return None
 
         if event != "Message":
@@ -391,7 +447,7 @@ class OCPPFilter:
                     manufacturer=self._cached_manufacturer(cp_id),
                     timestamp=timestamp,
                 )
-            ]
+            ] + self._update_occupied(cp_id, timestamp, cable_id, cable_id, status)
 
         if action == "StartTransaction":
             connector_id = payload.get("connectorId")
@@ -403,7 +459,7 @@ class OCPPFilter:
                     cp_id,
                 )
                 return None
-            return [self._new_idtag_sensor(cp_id, timestamp, connector_id, id_tag)]
+            return self._start_idtag(cp_id, timestamp, connector_id, id_tag)
 
         if action == "StopTransaction":
             # StopTransaction.req carries transactionId but not connectorId; the
@@ -417,7 +473,7 @@ class OCPPFilter:
                     cp_id,
                 )
                 return None
-            return [self._new_idtag_sensor(cp_id, timestamp, connector_id, None)]
+            return self._end_idtag(cp_id, timestamp, connector_id)
 
         if action == "MeterValues":
             messages: list[OCPPSensorData] = []
@@ -579,7 +635,7 @@ class OCPPFilter:
                     manufacturer=self._cached_manufacturer(cp_id),
                     timestamp=timestamp,
                 )
-            ]
+            ] + self._update_occupied(cp_id, timestamp, cable_id, connector_id, connector_status)
 
         if action == "TransactionEvent":
             event_type = payload.get("eventType")
@@ -603,7 +659,7 @@ class OCPPFilter:
                         cp_id,
                     )
                     return None
-                return [self._new_idtag_sensor(cp_id, timestamp, connector_id, id_tag)]
+                return self._start_idtag(cp_id, timestamp, connector_id, id_tag)
 
             if event_type == "Ended":
                 self._transaction_connector.get(cp_id, {}).pop(transaction_id, None)
@@ -614,7 +670,7 @@ class OCPPFilter:
                         cp_id,
                     )
                     return None
-                return [self._new_idtag_sensor(cp_id, timestamp, connector_id, None)]
+                return self._end_idtag(cp_id, timestamp, connector_id)
 
             return None
 
