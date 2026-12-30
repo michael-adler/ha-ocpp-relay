@@ -47,7 +47,7 @@ class MQTTPublisher:
         self._exit_task = False
         self._connected = False
 
-        self._mqtt = mqtt_client.Client()
+        self._mqtt = mqtt_client.Client(mqtt_client.CallbackAPIVersion.VERSION2)
         self._mqtt.connect_timeout = 60.0
         self._mqtt.on_connect = self._mqtt_on_connect
         self._mqtt.on_connect_fail = self._mqtt_on_connect_fail
@@ -139,14 +139,14 @@ class MQTTPublisher:
             self._logger.info("Re-publishing discovery message for topic %s", topic)
             self._mqtt.publish(topic, json.dumps(discover), qos=1, retain=False)
 
-    def _mqtt_on_connect(self, client, userdata, flags, rc, properties=None):
+    def _mqtt_on_connect(self, client, userdata, flags, reason_code, properties):
         """Handle broker connect callback."""
-        if rc != 0:
+        if reason_code != 0:
             self._logger.error(
-                "Error connecting to %s:%s, return code %s",
+                "Error connecting to %s:%s, reason: %s",
                 self._broker_host,
                 self._broker_port,
-                rc,
+                reason_code,
             )
             return
 
@@ -167,10 +167,10 @@ class MQTTPublisher:
         """Handle broker connect-failed callback."""
         self._logger.error("Failed to connect to MQTT broker %s:%s", self._broker_host, self._broker_port)
 
-    def _mqtt_on_disconnect(self, client, userdata, rc, properties=None):
+    def _mqtt_on_disconnect(self, client, userdata, disconnect_flags, reason_code, properties):
         """Handle broker disconnect; clear connection state so run() waits before publishing again."""
         self._logger.warning(
-            "Disconnected from MQTT broker %s:%s (rc=%s)", self._broker_host, self._broker_port, rc
+            "Disconnected from MQTT broker %s:%s (reason: %s)", self._broker_host, self._broker_port, reason_code
         )
         self._connected = False
         if self._loop is not None:
