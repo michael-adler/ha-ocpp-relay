@@ -17,7 +17,7 @@ from urllib.parse import urlsplit, urlunsplit
 import websockets
 import websockets.exceptions
 
-from ..shared import packet_cache
+from ..shared import keepalive, packet_cache
 from ..shared.anonymize import MAX_IDENTIFIER_LEN, JsonLog, register_identifier
 from ..shared.models import MessageData
 
@@ -36,7 +36,7 @@ MAX_SNOOP_MESSAGE_LEN = 2**20
 # pong arrives within CP_PING_TIMEOUT seconds.  The websockets default timeout of
 # 20 s drops chargers on short network outages, e.g. a Wi-Fi blip, that a CSMS
 # connection without pings would survive (issue #7).  Dead connections are still
-# detected, within about two minutes.
+# detected, within about two minutes.  See shared/keepalive.py for the CSMS side.
 CP_PING_INTERVAL = 20
 CP_PING_TIMEOUT = 120
 
@@ -277,6 +277,33 @@ class OCPPRelay:
         # See shared/packet_cache.py for the keys and limits.
         # Cleared per-CP on disconnect; replayed to snoop clients that connect mid-session.
         self._cp_packet_cache: dict[str, dict[str, MessageData]] = {}
+        # The current connection of each charge point: cp_id → (websocket, protocol).
+        # A charger can reconnect before the handler of its old connection is done.
+        self._sessions: dict[str, tuple] = {}
+
+    def _begin_session(self, cp_ws, cp_id: str, protocol: str) -> None:
+        """Make cp_ws the current connection of a charge point."""
+        if cp_id in self._sessions:
+            self._end_session(self._sessions[cp_id][0], cp_id)
+        self._sessions[cp_id] = (cp_ws, protocol)
+        self._logger.info("Charge point connected: %s (protocol=%s)", cp_id, protocol)
+        self._put_snoop(
+            MessageData(event="Connection", sender="CP", protocol=protocol, cp_id=cp_id)
+        )
+
+    def _end_session(self, cp_ws, cp_id: str) -> None:
+        """Drop the state of a charge point, unless a newer connection has replaced cp_ws."""
+        session = self._sessions.get(cp_id)
+        if session is None or session[0] is not cp_ws:
+            return
+        del self._sessions[cp_id]
+        self._trigger_state.pop(cp_id, None)
+        self._cp_packet_cache.pop(cp_id, None)
+        register_identifier(cp_id)
+        self._logger.info("Charge point disconnected: %s", cp_id)
+        self._put_snoop(
+            MessageData(event="Disconnection", sender="CP", protocol=session[1], cp_id=cp_id)
+        )
 
     def _put_snoop(self, msg: MessageData) -> None:
         """Put a message on the snoop queue, logging if the queue is full."""
@@ -527,17 +554,7 @@ class OCPPRelay:
             await cp_ws.close(code=4001, reason="missing OCPP sub-protocol")
             return
 
-        self._logger.info(
-            "Charge point connected: %s (protocol=%s)", charge_point_id, ws_subprotocol
-        )
-        self._put_snoop(
-            MessageData(
-                event="Connection",
-                sender="CP",
-                protocol=ws_subprotocol,
-                cp_id=charge_point_id,
-            )
-        )
+        self._begin_session(cp_ws, charge_point_id, ws_subprotocol)
 
         extra_headers = []
         if all([self._csms_id, self._csms_pass]):
@@ -548,6 +565,7 @@ class OCPPRelay:
         connect_kwargs = {
             "subprotocols": [ws_subprotocol],
             "additional_headers": extra_headers,
+            **keepalive.CONNECT_OPTIONS,
         }
         if self._csms_ssl_context is not None:
             connect_kwargs["ssl"] = self._csms_ssl_context
@@ -558,10 +576,12 @@ class OCPPRelay:
             csms_uri,
         )
         try:
-            async with websockets.connect(
-                csms_uri,
-                **connect_kwargs,
-            ) as csms_ws:
+            async with (
+                websockets.connect(csms_uri, **connect_kwargs) as csms_ws,
+                keepalive.CSMSKeepalive(
+                    csms_ws, charge_point_id, self._logger
+                ) as csms_keepalive,
+            ):
                 # Trigger BootNotification immediately so _cp_packet_cache is populated
                 # for any snoop client that connects after the CP.  The CALLRESULT will
                 # be intercepted in _process_cp_to_cpms_frame and not forwarded to CSMS.
@@ -581,6 +601,7 @@ class OCPPRelay:
                             target_name="CSMS",
                             cp_id=charge_point_id,
                             protocol=ws_subprotocol,
+                            csms_keepalive=csms_keepalive,
                             trigger_cp_ws=cp_ws,
                         )
                     ),
@@ -592,6 +613,7 @@ class OCPPRelay:
                             target_name="CP",
                             cp_id=charge_point_id,
                             protocol=ws_subprotocol,
+                            csms_keepalive=csms_keepalive,
                         )
                     ),
                 ]
@@ -614,6 +636,10 @@ class OCPPRelay:
                             task.cancel()
                     await asyncio.gather(*tasks, boot_task, return_exceptions=True)
 
+                    # Closing can take seconds, and the charger may reconnect
+                    # meanwhile, so finish this session first.
+                    self._end_session(cp_ws, charge_point_id)
+
                     # Politely close both websockets if still open.
                     for sock in (cp_ws, csms_ws):
                         await _close_ws(sock)
@@ -627,18 +653,8 @@ class OCPPRelay:
                 "Unexpected error in relay for charge point %s: %s", charge_point_id, err
             )
         finally:
-            self._trigger_state.pop(charge_point_id, None)
-            self._cp_packet_cache.pop(charge_point_id, None)
-            register_identifier(charge_point_id)
-            self._logger.info("Charge point disconnected: %s", charge_point_id)
-            self._put_snoop(
-                MessageData(
-                    event="Disconnection",
-                    sender="CP",
-                    protocol=ws_subprotocol,
-                    cp_id=charge_point_id,
-                )
-            )
+            # Already done above, unless the CSMS connect itself failed.
+            self._end_session(cp_ws, charge_point_id)
             # Ensure the CP socket is closed even if the CSMS connect itself failed.
             await _close_ws(cp_ws)
 
@@ -650,6 +666,7 @@ class OCPPRelay:
         target_name: str,
         cp_id: str,
         protocol: str,
+        csms_keepalive: keepalive.CSMSKeepalive,
         trigger_cp_ws=None,
     ) -> None:
         """Forward frames one direction and optionally mirror them to snoop.
@@ -674,6 +691,8 @@ class OCPPRelay:
                     "Connection closed on %s side for CP %s: %s", source_name, cp_id, err
                 )
                 return
+            if source_name == "CSMS":
+                csms_keepalive.note_received()
 
             # Guard against malformed (non-list) OCPP frames before indexing.
             # Besides JSONDecodeError, json.loads() raises other ValueErrors, e.g.
@@ -727,6 +746,8 @@ class OCPPRelay:
                 )
 
             if should_forward:
+                if target_name == "CSMS" and json_message[0] == 2:
+                    csms_keepalive.note_request()
                 try:
                     await target_ws.send(message)
                 except websockets.exceptions.ConnectionClosed as err:

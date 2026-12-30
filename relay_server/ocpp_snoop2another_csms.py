@@ -115,7 +115,7 @@ from typing import Optional
 import websockets
 import websockets.exceptions
 
-from custom_components.ha_ocpp_relay.shared import packet_cache
+from custom_components.ha_ocpp_relay.shared import keepalive, packet_cache
 from relay_server.cli.common import add_anon_argument, apply_yaml_section_defaults, configure_logging
 from relay_server.common.types import MessageData
 
@@ -482,13 +482,18 @@ class _Forwarder:
 
     async def _csms_connect_once(self, cp_id: str, url: str, proto: str) -> None:
         """Run one CSMS session: send CP traffic, synthesize heartbeats, respond to CSMS CALLs."""
-        async with websockets.connect(url, subprotocols=[proto]) as ws:
+        async with (
+            websockets.connect(
+                url, subprotocols=[proto], **keepalive.CONNECT_OPTIONS
+            ) as ws,
+            keepalive.CSMSKeepalive(ws, cp_id, self._log) as csms_keepalive,
+        ):
             self._log.info("CSMS connected for %s", cp_id)
             send_task = asyncio.create_task(
-                self._csms_send_loop(cp_id, ws), name=f"send-{cp_id}"
+                self._csms_send_loop(cp_id, ws, csms_keepalive), name=f"send-{cp_id}"
             )
             recv_task = asyncio.create_task(
-                self._csms_recv_loop(cp_id, ws), name=f"recv-{cp_id}"
+                self._csms_recv_loop(cp_id, ws, csms_keepalive), name=f"recv-{cp_id}"
             )
             hb_task = asyncio.create_task(
                 self._heartbeat_loop(cp_id), name=f"hb-{cp_id}"
@@ -525,7 +530,9 @@ class _Forwarder:
             except asyncio.QueueFull:
                 self._log.warning("Queue full for %s, dropping synthetic Heartbeat", cp_id)
 
-    async def _csms_send_loop(self, cp_id: str, ws) -> None:
+    async def _csms_send_loop(
+        self, cp_id: str, ws, csms_keepalive: keepalive.CSMSKeepalive
+    ) -> None:
         """Drain the per-CP queue and send each frame to the CSMS."""
         state = self._cp.get(cp_id)
         if state is None:
@@ -536,11 +543,16 @@ class _Forwarder:
                 self._log.debug("→ secondary [%s]: %s", cp_id, _describe_frame(json.loads(raw)))
             except Exception:
                 pass
+            csms_keepalive.note_request()  # only CALLs are queued
             await ws.send(raw)
 
-    async def _csms_recv_loop(self, cp_id: str, ws) -> None:
+    async def _csms_recv_loop(
+        self, cp_id: str, ws, csms_keepalive: keepalive.CSMSKeepalive | None = None
+    ) -> None:
         """Read frames from the CSMS, responding to CALLs and discarding the rest."""
         async for raw in ws:
+            if csms_keepalive is not None:
+                csms_keepalive.note_received()
             try:
                 frame = json.loads(raw)
             except json.JSONDecodeError:
